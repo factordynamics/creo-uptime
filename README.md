@@ -1,10 +1,10 @@
 # creo-uptime
 
-An outside uptime check for [itscreo.com](https://itscreo.com), run by GitHub Actions every 5 minutes.
+An outside uptime check for [itscreo.com](https://itscreo.com), run by GitHub Actions every 5 minutes. The site's edge Worker has a daily request allowance, so most runs make 3 Worker requests and the full runs 5.
 
 Each run checks:
 
-- `/`, `/stock/AAPL`, `/superinvestors`, `/portfolio`, `/pricing` and `/v1/tape` answer 200 with their expected content;
+- `/` and `/stock/AAPL` answer 200 with their expected content (every run), and so do `/superinvestors`, `/portfolio`, `/pricing` and `/v1/tape` (the :00 and :30 runs and hand runs);
 - every component in `/v1/status` is operational, idle or disabled;
 - a database-backed read (`/v1/alerts` with a cursor past every alert) answers 200, not 503;
 - the site is served through Cloudflare and its TLS certificate has at least 14 days left.

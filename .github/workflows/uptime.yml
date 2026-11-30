@@ -1,10 +1,14 @@
 name: Uptime
-# Outside check of itscreo.com every 5 minutes from a GitHub-hosted runner. A failure opens
+# Outside check of itscreo.com every 5 minutes from a GitHub-hosted runner. Most runs check
+# /v1/status, a database read, / and /stock/AAPL; the :00 and :30 runs and hand runs check the
+# full page set. The site's edge Worker has a daily request allowance, so the light runs keep
+# to 3 Worker requests and the full runs to 5. A failure opens
 # one issue labelled "uptime" in this repository, or comments on it while it is open; a later
 # pass closes it. Requests send DNT and Sec-GPC, so the site never records them as visits.
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "5-25/5,35-55/5 * * * *"
+    - cron: "0,30 * * * *"
   workflow_dispatch:
     inputs:
       origin:
@@ -19,6 +23,7 @@ concurrency:
 env:
   TITLE: "itscreo.com is down or degraded"
   ORIGIN: ${{ inputs.origin || 'https://itscreo.com' }}
+  FULL: ${{ github.event_name != 'schedule' || github.event.schedule == '0,30 * * * *' }}
 jobs:
   uptime:
     runs-on: ubuntu-latest
@@ -38,12 +43,14 @@ jobs:
               if ! grep -qF -- "$2" "$body"; then echo "FAIL $1: 200 but no \"$2\""; fails=$((fails+1)); return 1; fi
               echo "ok   $1: HTTP $code"
             }
-            get / "<title>Creo"
+            get / "<title>Creo"; cp "$hdr" "$hdr.root"
             get /stock/AAPL "Apple (AAPL)"
-            get /superinvestors "<title>Superinvestors"
-            get /portfolio "<title>Analyze your portfolio"
-            get /pricing "<title>Pricing"
-            get /v1/tape '"events"'
+            if [ "$FULL" = true ]; then
+              get /superinvestors "<title>Superinvestors"
+              get /portfolio "<title>Analyze your portfolio"
+              get /pricing "<title>Pricing"
+              get /v1/tape '"events"'
+            fi
             # A database read: a cursor past every alert still queries Postgres (503 without
             # it), and the unique URL keeps Cloudflare from answering from cache.
             get "/v1/alerts?limit=1&since=$(date +%s)" '"alerts"'
@@ -53,10 +60,9 @@ jobs:
               if [ -n "$bad" ]; then echo "FAIL /v1/status:"; echo "$bad" | sed 's/^/     /'; fails=$((fails+1));
               else echo "ok   /v1/status: every component operational, idle or disabled"; fi
             fi
-            # TLS and Cloudflare: the edge answers, and the certificate has 14+ days left.
+            # TLS and Cloudflare: / came through Cloudflare, and the certificate has 14+ days left.
             host=${ORIGIN#https://}; host=${host%%/*}
-            curl -s -m 20 -o /dev/null -D "$hdr" "https://$host/" || true
-            if grep -qi '^server: cloudflare' "$hdr" && grep -qi '^cf-ray:' "$hdr"; then echo "ok   Cloudflare: $(grep -i '^cf-ray:' "$hdr" | tr -d '\r')"
+            if grep -qi '^server: cloudflare' "$hdr.root" && grep -qi '^cf-ray:' "$hdr.root"; then echo "ok   Cloudflare: $(grep -i '^cf-ray:' "$hdr.root" | tr -d '\r')"
             else echo "FAIL Cloudflare: no server: cloudflare / cf-ray header"; fails=$((fails+1)); fi
             end=$(echo | timeout 20 openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null \
               | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
