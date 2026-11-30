@@ -1,0 +1,92 @@
+name: Uptime
+# Outside check of itscreo.com every 5 minutes from a GitHub-hosted runner. A failure opens
+# one issue labelled "uptime" in this repository, or comments on it while it is open; a later
+# pass closes it. Requests send DNT and Sec-GPC, so the site never records them as visits.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      origin:
+        description: "Site to check (a drill can point at a path that fails)"
+        default: "https://itscreo.com"
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+env:
+  TITLE: "itscreo.com is down or degraded"
+  ORIGIN: ${{ inputs.origin || 'https://itscreo.com' }}
+jobs:
+  uptime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check pages, /v1/status, the database, TLS and Cloudflare (retry once after 30 s)
+        id: check
+        continue-on-error: true
+        run: |
+          check() {
+            local fails=0 body="$RUNNER_TEMP/body" hdr="$RUNNER_TEMP/hdr"
+            get() { # path, then text the answer must contain
+              local code
+              code=$(curl -s -m 20 -H 'DNT: 1' -H 'Sec-GPC: 1' -H 'User-Agent: creo-uptime' \
+                -o "$body" -D "$hdr" -w '%{http_code} %{time_starttransfer}' "$ORIGIN$1") || code="000 timeout"
+              if [ "${code%% *}" != 200 ]; then echo "FAIL $1: HTTP $code"; fails=$((fails+1)); return 1; fi
+              if ! grep -qF -- "$2" "$body"; then echo "FAIL $1: 200 but no \"$2\""; fails=$((fails+1)); return 1; fi
+              echo "ok   $1: HTTP $code"
+            }
+            get / "<title>Creo"
+            get /stock/AAPL "Apple (AAPL)"
+            get /superinvestors "<title>Superinvestors"
+            get /portfolio "<title>Analyze your portfolio"
+            get /pricing "<title>Pricing"
+            get /v1/tape '"events"'
+            # A database read: a cursor past every alert still queries Postgres (503 without
+            # it), and the unique URL keeps Cloudflare from answering from cache.
+            get "/v1/alerts?limit=1&since=$(date +%s)" '"alerts"'
+            if get /v1/status '"components"'; then
+              bad=$(jq -r '[.status] + [.components[] | select(.status | IN("operational","idle","disabled") | not)
+                | "\(.name)=\(.status): \(.detail)"] | map(select(. != "operational")) | .[]' "$body")
+              if [ -n "$bad" ]; then echo "FAIL /v1/status:"; echo "$bad" | sed 's/^/     /'; fails=$((fails+1));
+              else echo "ok   /v1/status: every component operational, idle or disabled"; fi
+            fi
+            # TLS and Cloudflare: the edge answers, and the certificate has 14+ days left.
+            host=${ORIGIN#https://}; host=${host%%/*}
+            curl -s -m 20 -o /dev/null -D "$hdr" "https://$host/" || true
+            if grep -qi '^server: cloudflare' "$hdr" && grep -qi '^cf-ray:' "$hdr"; then echo "ok   Cloudflare: $(grep -i '^cf-ray:' "$hdr" | tr -d '\r')"
+            else echo "FAIL Cloudflare: no server: cloudflare / cf-ray header"; fails=$((fails+1)); fi
+            end=$(echo | timeout 20 openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null \
+              | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+            if [ -n "$end" ] && [ $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 )) -ge 14 ]; then echo "ok   TLS: certificate valid until $end"
+            else echo "FAIL TLS: certificate unreadable or expiring (${end:-none})"; fails=$((fails+1)); fi
+            return $fails
+          }
+          report="$RUNNER_TEMP/report.txt"
+          if check > "$report" 2>&1; then cat "$report"; exit 0; fi
+          cat "$report"; echo "Retrying once in 30 s"; sleep 30
+          { echo "First try:"; cat "$report"; echo; echo "Retry after 30 s:"; } > "$report.all"
+          if check >> "$report.all" 2>&1; then mv "$report.all" "$report"; cat "$report"; exit 0; fi
+          mv "$report.all" "$report"; cat "$report"; exit 1
+      - name: Open, update or close the uptime issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.check.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          number=$(gh issue list --state open --label uptime --json number --jq '.[0].number // empty')
+          report="$RUNNER_TEMP/report.txt"
+          [ -s "$report" ] || echo "The check did not finish; see the run log." > "$report"
+          body=$(printf '%s %s (%s): %s\n\n```\n%s\n```\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" \
+            "$RUN_URL" "$ORIGIN" "$OUTCOME" "$(cat "$report")")
+          if [ "$OUTCOME" = success ]; then
+            [ -z "$number" ] || gh issue close "$number" --comment "Recovered. $body"
+          elif [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh label create uptime --color B60205 --description "itscreo.com outside uptime check" 2>/dev/null || true
+            gh issue create --title "$TITLE" --label uptime --body "$body"
+          fi
+          [ "$OUTCOME" = success ]
