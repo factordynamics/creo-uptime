@@ -14,3 +14,5 @@ A failing check is retried once after 30 seconds. If it fails again, the run fai
 To run it by hand: Actions → Uptime → Run workflow. The `origin` input can point at a path that fails (for example `https://itscreo.com/__uptime_drill`) to test the alert.
 
 A second workflow, Keepalive, commits a one-line `HEARTBEAT` file once a month, because GitHub turns off scheduled workflows in a public repository after 60 days without activity.
+
+Schedules: light runs at 5–25 and 35–55 past the hour (every 5 minutes), full runs at :00 and :30, Keepalive on the 1st of each month.
