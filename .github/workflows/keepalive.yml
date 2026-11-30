@@ -1,0 +1,28 @@
+name: Keepalive
+# GitHub turns off scheduled workflows in a public repository after 60 days without activity.
+# Once a month this commits a one-line heartbeat through the contents API, so the Uptime
+# schedule never goes dormant.
+on:
+  schedule:
+    - cron: "23 6 1 * *"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - name: Commit the heartbeat
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          line=$(date -u '+%Y-%m-%dT%H:%M:%SZ keepalive for the Uptime schedule')
+          sha=$(gh api "repos/$GH_REPO/contents/HEARTBEAT" --jq .sha 2>/dev/null || true)
+          gh api -X PUT "repos/$GH_REPO/contents/HEARTBEAT" -f message="Keepalive heartbeat" \
+            -f content="$(printf '%s\n' "$line" | base64 -w0)" ${sha:+-f sha="$sha"} --jq .commit.sha

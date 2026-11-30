@@ -12,3 +12,5 @@ Each run checks:
 A failing check is retried once after 30 seconds. If it fails again, the run fails and opens an issue labelled `uptime` (or comments on the open one). The next passing run closes it.
 
 To run it by hand: Actions → Uptime → Run workflow. The `origin` input can point at a path that fails (for example `https://itscreo.com/__uptime_drill`) to test the alert.
+
+A second workflow, Keepalive, commits a one-line `HEARTBEAT` file once a month, because GitHub turns off scheduled workflows in a public repository after 60 days without activity.
