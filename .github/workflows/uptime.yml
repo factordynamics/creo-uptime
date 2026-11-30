@@ -7,7 +7,7 @@ name: Uptime
 # pass closes it. Requests send DNT and Sec-GPC, so the site never records them as visits.
 on:
   schedule:
-    - cron: "5-25/5,35-55/5 * * * *"
+    - cron: "5,10,15,20,25,35,40,45,50,55 * * * *"
     - cron: "0,30 * * * *"
   workflow_dispatch:
     inputs:
