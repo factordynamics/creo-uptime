@@ -76,7 +76,11 @@ jobs:
           { echo "First try:"; cat "$report"; echo; echo "Retry after 30 s:"; } > "$report.all"
           if check >> "$report.all" 2>&1; then mv "$report.all" "$report"; cat "$report"; exit 0; fi
           mv "$report.all" "$report"; cat "$report"; exit 1
-      - name: Open, update or close the uptime issue
+      - name: Comment on or close the uptime issue
+        # Only the 1-minute probe on gene opens uptime issues, so an outage never gets two.
+        # This job comments on the open one, or fails without opening one (the failed run
+        # emails the repository's watchers); the probe opens the issue after its second
+        # failed probe, within about 2 minutes. Whichever check sees recovery first closes it.
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -93,7 +97,7 @@ jobs:
           elif [ -n "$number" ]; then
             gh issue comment "$number" --body "$body"
           else
-            gh label create uptime --color B60205 --description "itscreo.com outside uptime check" 2>/dev/null || true
-            gh issue create --title "$TITLE" --label uptime --body "$body"
+            echo "No open uptime issue: the probe on gene opens it after two failed probes in a row." >> "$GITHUB_STEP_SUMMARY"
+            printf '%s\n' "$body" >> "$GITHUB_STEP_SUMMARY"
           fi
           [ "$OUTCOME" = success ]
