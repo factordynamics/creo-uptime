@@ -51,9 +51,9 @@ jobs:
               get /pricing "<title>Pricing"
               get /v1/tape '"events"'
             fi
-            # A database read: a cursor past every alert still queries Postgres (503 without
-            # it), and the unique URL keeps Cloudflare from answering from cache.
-            get "/v1/alerts?limit=1&since=$(date +%s)" '"alerts"'
+            # A database read: /health/ready takes a pool connection and runs SELECT 1 (503 when
+            # the site can't get one). Cloudflare doesn't cache it (cf-cache-status: DYNAMIC).
+            get /health/ready '"ready"'
             if get /v1/status '"components"'; then
               bad=$(jq -r '[.status] + [.components[] | select(.status | IN("operational","idle","disabled") | not)
                 | "\(.name)=\(.status): \(.detail)"] | map(select(. != "operational")) | .[]' "$body")
