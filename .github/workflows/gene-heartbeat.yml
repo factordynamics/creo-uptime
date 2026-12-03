@@ -1,0 +1,67 @@
+name: Gene heartbeat
+# Second layer of creo's ops watchdog. The watchdog on gene (creo-watchdog.timer, every 10
+# minutes) sets the repo variable GENE_HEARTBEAT to the Unix time of its last pass. If that is
+# older than 60 minutes, gene (and with it every gene-side alert) has stopped, so this run
+# emails Andreas directly through Resend: once, then every 2 hours while it lasts, then an
+# all-clear. An open "gene-heartbeat" issue holds that state between runs.
+on:
+  schedule:
+    - cron: "4-59/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: Send a test email through this path and stop
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: gene-heartbeat
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      - name: Check gene's heartbeat
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BEAT: ${{ vars.GENE_HEARTBEAT }}
+          RESEND_SEND_KEY: ${{ secrets.RESEND_SEND_KEY }}
+          ALERT_TO: ${{ secrets.ALERT_TO }}
+          EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          now=$(date +%s)
+          age=$(( (now - ${BEAT:-0}) / 60 ))
+          last=$(date -u -d "@${BEAT:-0}" '+%Y-%m-%d %H:%M UTC')
+          echo "$EVENT run at $(date -u '+%Y-%m-%d %H:%M:%S UTC'); gene's last pass $last ($age min ago)" | tee -a "$GITHUB_STEP_SUMMARY"
+          mail() {
+            jq -n --arg to "$ALERT_TO" --arg s "$1" --arg t "$2" \
+              '{from: "Creo alerts <alerts@itscreo.com>", to: [$to], subject: $s, text: $t}' \
+            | curl -sS -m 20 --fail-with-body https://api.resend.com/emails \
+                -H "Authorization: Bearer $RESEND_SEND_KEY" -H 'Content-Type: application/json' -d @-
+          }
+          if [ "${{ inputs.test }}" = true ]; then
+            mail "[creo] Test alert from GitHub (gene heartbeat check)" "This is a test of the second layer of creo's ops watchdog, sent from GitHub Actions at $(date -u '+%H:%M UTC'). It emails you if gene stops. Gene's last pass: $last ($age min ago). Nothing is wrong. Run: $RUN_URL"
+            exit 0
+          fi
+          n=$(gh issue list --state open --label gene-heartbeat --json number --jq '.[0].number // empty')
+          if [ "$age" -gt 60 ]; then
+            msg="creo's watchdog on gene last ran at $last, $age minutes ago (limit 60). Gene has stopped, so none of its alerts (agents, production, memory) can reach you until it is back. Check gene and its systemd timers (creo-watchdog, creo-uptime-probe, creo-memwatch). Run: $RUN_URL"
+            if [ -z "$n" ]; then
+              mail "[creo] ALERT gene stopped: no watchdog pass for $age min" "$msg"
+              gh issue create --label gene-heartbeat --title "Gene's watchdog has stopped" --body "$msg"
+            else
+              since=$(gh issue view "$n" --json comments,createdAt --jq '[.createdAt, (.comments[].createdAt)] | max')
+              if [ $(( now - $(date -d "$since" +%s) )) -ge 7200 ]; then
+                mail "[creo] still: gene stopped, no watchdog pass for $age min" "$msg"
+                gh issue comment "$n" --body "Still stale at $(date -u '+%H:%M UTC'): $msg"
+              fi
+            fi
+          elif [ -n "$n" ]; then
+            mail "[creo] all clear: gene's watchdog is running again" "Gene's watchdog ran at $last, so gene is back. Run: $RUN_URL"
+            gh issue close "$n" --comment "All clear: gene's watchdog ran at $last."
+          fi

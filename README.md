@@ -15,4 +15,6 @@ To run it by hand: Actions → Uptime → Run workflow. The `origin` input can p
 
 A second workflow, Keepalive, commits a one-line `HEARTBEAT` file once a month, because GitHub turns off scheduled workflows in a public repository after 60 days without activity.
 
+A third workflow, Gene heartbeat, is the outside layer of creo's ops watchdog. The watchdog on gene sets the repo variable `GENE_HEARTBEAT` on every pass (every 10 minutes); this workflow runs every 10 minutes and emails the owner through Resend (secrets `RESEND_SEND_KEY`, sending-only, and `ALERT_TO`) if that is older than 60 minutes, then every 2 hours, then an all-clear. An open `gene-heartbeat` issue holds that state. Run it by hand with `test` checked to send a test email.
+
 Schedules: light runs at 5–25 and 35–55 past the hour (every 5 minutes), full runs at :00 and :30, Keepalive on the 1st of each month.
