@@ -2,11 +2,12 @@ name: Uptime
 # Outside check of itscreo.com every 5 minutes from a GitHub-hosted runner. Most runs check
 # /v1/status, a database read, / and /stock/AAPL; the :00 and :30 runs and hand runs check the
 # full page set. The site's edge Worker has a daily request allowance, so the light runs keep
-# to 3 Worker requests and the full runs to 5. A run fails only when / or /stock/AAPL fails (a
-# failed scheduled run emails the repository's watchers, so it must mean a real outage); every
-# other check that fails, such as the database read or /v1/status while the pages load ("database
-# slow, pages serving"), the other pages, Cloudflare or TLS, writes a warning annotation and the
-# run passes. A failure comments on the open "uptime" issue; a later pass closes it. Requests send DNT and Sec-GPC, so the site never records them as visits.
+# to 3 Worker requests and the full runs to 5. A run fails only when / or /stock/AAPL fails through
+# itscreo.com (so an edge outage fails it too), or the certificate is unreadable or has under 7
+# days left: a failed scheduled run emails the repository's watchers, so it must mean a real
+# outage. Every other check that fails, such as the database read or /v1/status while the pages
+# load ("database slow, pages serving"), the other pages, Cloudflare or a certificate with 7–13
+# days left, writes a warning annotation and the run passes. A failure comments on the open "uptime" issue; a later pass closes it. Requests send DNT and Sec-GPC, so the site never records them as visits.
 on:
   schedule:
     - cron: "5,10,15,20,25,35,40,45,50,55 * * * *"
@@ -69,8 +70,12 @@ jobs:
             else echo "WARN Cloudflare: no server: cloudflare / cf-ray header"; fi
             end=$(echo | timeout 20 openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null \
               | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
-            if [ -n "$end" ] && [ $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 )) -ge 14 ]; then echo "ok   TLS: certificate valid until $end"
-            else echo "WARN TLS: certificate unreadable or expiring (${end:-none})"; fi
+            # Unreadable or under 7 days fails the run; 7 to 13 days warns. An invalid chain or name
+            # already fails / and /stock/AAPL, since curl verifies the certificate.
+            days=$( [ -n "$end" ] && echo $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 )) || echo -1)
+            if [ "$days" -ge 14 ]; then echo "ok   TLS: certificate valid until $end"
+            elif [ "$days" -ge 7 ]; then echo "WARN TLS: certificate expires in $days days ($end)"
+            else echo "FAIL TLS: certificate unreadable or expiring in under 7 days (${end:-none})"; fails=$((fails+1)); fi
             return $fails
           }
           report="$RUNNER_TEMP/report.txt"
