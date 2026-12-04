@@ -2,9 +2,11 @@ name: Uptime
 # Outside check of itscreo.com every 5 minutes from a GitHub-hosted runner. Most runs check
 # /v1/status, a database read, / and /stock/AAPL; the :00 and :30 runs and hand runs check the
 # full page set. The site's edge Worker has a daily request allowance, so the light runs keep
-# to 3 Worker requests and the full runs to 5. A failure opens
-# one issue labelled "uptime" in this repository, or comments on it while it is open; a later
-# pass closes it. Requests send DNT and Sec-GPC, so the site never records them as visits.
+# to 3 Worker requests and the full runs to 5. A run fails only when / or /stock/AAPL fails (a
+# failed scheduled run emails the repository's watchers, so it must mean a real outage); every
+# other check that fails, such as the database read or /v1/status while the pages load ("database
+# slow, pages serving"), the other pages, Cloudflare or TLS, writes a warning annotation and the
+# run passes. A failure comments on the open "uptime" issue; a later pass closes it. Requests send DNT and Sec-GPC, so the site never records them as visits.
 on:
   schedule:
     - cron: "5,10,15,20,25,35,40,45,50,55 * * * *"
@@ -29,22 +31,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check pages, /v1/status, the database, TLS and Cloudflare (retry once after 30 s)
+      - name: Check pages, /v1/status, the database, TLS and Cloudflare (retry once after 30 s if a page fails)
         id: check
         continue-on-error: true
         run: |
           check() {
             local fails=0 body="$RUNNER_TEMP/body" hdr="$RUNNER_TEMP/hdr"
-            get() { # path, then text the answer must contain
-              local code
+            # FAIL (/ and /stock/AAPL) fails the run; WARN (every other check) only annotates it.
+            get() { # path, then text the answer must contain, then page (fails the run) or warn
+              local code tag=WARN; [ "$3" = page ] && tag=FAIL
               code=$(curl -s -m 20 -H 'DNT: 1' -H 'Sec-GPC: 1' -H 'User-Agent: creo-uptime' \
                 -o "$body" -D "$hdr" -w '%{http_code} %{time_starttransfer}' "$ORIGIN$1") || code="000 timeout"
-              if [ "${code%% *}" != 200 ]; then echo "FAIL $1: HTTP $code"; fails=$((fails+1)); return 1; fi
-              if ! grep -qF -- "$2" "$body"; then echo "FAIL $1: 200 but no \"$2\""; fails=$((fails+1)); return 1; fi
+              if [ "${code%% *}" != 200 ]; then echo "$tag $1: HTTP $code"; [ $tag = WARN ] || fails=$((fails+1)); return 1; fi
+              if ! grep -qF -- "$2" "$body"; then echo "$tag $1: 200 but no \"$2\""; [ $tag = WARN ] || fails=$((fails+1)); return 1; fi
               echo "ok   $1: HTTP $code"
             }
-            get / "<title>Creo"; cp "$hdr" "$hdr.root"
-            get /stock/AAPL "Apple (AAPL)"
+            get / "<title>Creo" page; cp "$hdr" "$hdr.root"
+            get /stock/AAPL "Apple (AAPL)" page
             if [ "$FULL" = true ]; then
               get /superinvestors "<title>Superinvestors"
               get /portfolio "<title>Analyze your portfolio"
@@ -57,24 +60,31 @@ jobs:
             if get /v1/status '"components"'; then
               bad=$(jq -r '[.status] + [.components[] | select(.status | IN("operational","idle","disabled") | not)
                 | "\(.name)=\(.status): \(.detail)"] | map(select(. != "operational")) | .[]' "$body")
-              if [ -n "$bad" ]; then echo "FAIL /v1/status:"; echo "$bad" | sed 's/^/     /'; fails=$((fails+1));
+              if [ -n "$bad" ]; then echo "WARN /v1/status: $(echo "$bad" | paste -sd ';' -)";
               else echo "ok   /v1/status: every component operational, idle or disabled"; fi
             fi
             # TLS and Cloudflare: / came through Cloudflare, and the certificate has 14+ days left.
             host=${ORIGIN#https://}; host=${host%%/*}
             if grep -qi '^server: cloudflare' "$hdr.root" && grep -qi '^cf-ray:' "$hdr.root"; then echo "ok   Cloudflare: $(grep -i '^cf-ray:' "$hdr.root" | tr -d '\r')"
-            else echo "FAIL Cloudflare: no server: cloudflare / cf-ray header"; fails=$((fails+1)); fi
+            else echo "WARN Cloudflare: no server: cloudflare / cf-ray header"; fi
             end=$(echo | timeout 20 openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null \
               | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
             if [ -n "$end" ] && [ $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 )) -ge 14 ]; then echo "ok   TLS: certificate valid until $end"
-            else echo "FAIL TLS: certificate unreadable or expiring (${end:-none})"; fails=$((fails+1)); fi
+            else echo "WARN TLS: certificate unreadable or expiring (${end:-none})"; fi
             return $fails
           }
           report="$RUNNER_TEMP/report.txt"
-          if check > "$report" 2>&1; then cat "$report"; exit 0; fi
+          warn() { # one annotation per check that failed on the last try; the run still passes
+            if grep -qE '^WARN /(health/ready|v1/status)' "$1"; then
+              echo "::warning::database slow, pages serving: / and /stock/AAPL loaded, but $(grep -E '^WARN /(health/ready|v1/status)' "$1" | cut -c6- | paste -sd ';' -)"
+            fi
+            grep -E '^WARN ' "$1" | grep -vE '^WARN /(health/ready|v1/status)' | cut -c6- | sed 's/^/::warning::/' || true
+          }
+          if check > "$report" 2>&1; then cat "$report"; warn "$report"; exit 0; fi
           cat "$report"; echo "Retrying once in 30 s"; sleep 30
           { echo "First try:"; cat "$report"; echo; echo "Retry after 30 s:"; } > "$report.all"
-          if check >> "$report.all" 2>&1; then mv "$report.all" "$report"; cat "$report"; exit 0; fi
+          if check > "$report.last" 2>&1; then cat "$report.last" >> "$report.all"; mv "$report.all" "$report"; cat "$report"; warn "$report.last"; exit 0; fi
+          cat "$report.last" >> "$report.all"
           mv "$report.all" "$report"; cat "$report"; exit 1
       - name: Comment on or close the uptime issue
         # Only the 1-minute probe on gene opens uptime issues, so an outage never gets two.
