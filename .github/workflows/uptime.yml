@@ -1,13 +1,17 @@
 name: Uptime
-# Outside check of itscreo.com every 5 minutes from a GitHub-hosted runner. Most runs check
-# /v1/status, a database read, / and /stock/AAPL; the :00 and :30 runs and hand runs check the
-# full page set. The site's edge Worker has a daily request allowance, so the light runs keep
-# to 3 Worker requests and the full runs to 5. A run fails only when / or /stock/AAPL fails through
-# itscreo.com (so an edge outage fails it too), or the certificate is unreadable or has under 7
-# days left: a failed scheduled run emails the repository's watchers, so it must mean a real
-# outage. Every other check that fails, such as the database read or /v1/status while the pages
-# load ("database slow, pages serving"), the other pages, Cloudflare or a certificate with 7–13
-# days left, writes a warning annotation and the run passes. A failure comments on the open "uptime" issue; a later pass closes it. Requests send DNT and Sec-GPC, so the site never records them as visits.
+# Outside check of itscreo.com every 5 minutes from a GitHub-hosted runner. GitHub's own
+# schedule rarely fires for this repository, so gene's probe dispatches most runs (and does so
+# before its own page loads, so a hung site can't stop it). Every run loads /, /stock/AAPL,
+# /v1/status and /v1/tape through itscreo.com (so an edge outage counts too), each with a 10 s
+# limit: a non-200 answer or no answer within 10 s is a page failure (COO Dec 11). The :00 and
+# :30 runs and hand runs also load /superinvestors, /portfolio and /pricing, which only warn.
+# A run is an OUTAGE only when the pages fail on every try for 5 minutes or more: the run retries
+# every 60 s until a try passes (a blip: the run passes with a warning) or 5 minutes have gone
+# by with every try failing. Then it fails, which emails the repository's watchers, and opens the
+# "uptime" issue (or comments on the open one). The database read or a /v1/status component while
+# the pages load ("database slow, pages serving"), Cloudflare and a certificate with 7-13 days
+# left only warn; an unreadable certificate or one under 7 days fails. A later pass closes the
+# issue. Requests send DNT and Sec-GPC, so the site never records them as visits.
 on:
   schedule:
     - cron: "5,10,15,20,25,35,40,45,50,55 * * * *"
@@ -30,52 +34,54 @@ env:
 jobs:
   uptime:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Check pages, /v1/status, the database, TLS and Cloudflare (retry once after 30 s if a page fails)
+      - name: Check pages, the database, TLS and Cloudflare (an outage is 5 minutes of failing tries)
         id: check
         continue-on-error: true
         run: |
           check() {
             local fails=0 body="$RUNNER_TEMP/body" hdr="$RUNNER_TEMP/hdr"
-            # FAIL (/ and /stock/AAPL) fails the run; WARN (every other check) only annotates it.
+            # FAIL (/, /stock/AAPL, /v1/status, /v1/tape) fails the try; WARN only annotates it.
             get() { # path, then text the answer must contain, then page (fails the run) or warn
               local code tag=WARN; [ "$3" = page ] && tag=FAIL
-              code=$(curl -s -m 20 -H 'DNT: 1' -H 'Sec-GPC: 1' -H 'User-Agent: creo-uptime' \
-                -o "$body" -D "$hdr" -w '%{http_code} %{time_starttransfer}' "$ORIGIN$1") || code="000 timeout"
+              code=$(curl -s -m 10 -H 'DNT: 1' -H 'Sec-GPC: 1' -H 'User-Agent: creo-uptime' \
+                -o "$body" -D "$hdr" -w '%{http_code} %{time_total}' "$ORIGIN$1") || code="000 (no answer within 10 s)"
               if [ "${code%% *}" != 200 ]; then echo "$tag $1: HTTP $code"; [ $tag = WARN ] || fails=$((fails+1)); return 1; fi
               if ! grep -qF -- "$2" "$body"; then echo "$tag $1: 200 but no \"$2\""; [ $tag = WARN ] || fails=$((fails+1)); return 1; fi
               echo "ok   $1: HTTP $code"
             }
             get / "<title>Creo" page; cp "$hdr" "$hdr.root"
             get /stock/AAPL "Apple (AAPL)" page
-            if [ "$FULL" = true ]; then
-              get /superinvestors "<title>Superinvestors"
-              get /portfolio "<title>Analyze your portfolio"
-              get /pricing "<title>Pricing"
-              get /v1/tape '"events"'
-            fi
-            # A database read: /health/ready takes a pool connection and runs SELECT 1 (503 when
-            # the site can't get one). Cloudflare doesn't cache it (cf-cache-status: DYNAMIC).
-            get /health/ready '"ready"'
-            if get /v1/status '"components"'; then
+            if get /v1/status '"components"' page; then
               bad=$(jq -r '[.status] + [.components[] | select(.status | IN("operational","idle","disabled") | not)
                 | "\(.name)=\(.status): \(.detail)"] | map(select(. != "operational")) | .[]' "$body")
               if [ -n "$bad" ]; then echo "WARN /v1/status: $(echo "$bad" | paste -sd ';' -)";
               else echo "ok   /v1/status: every component operational, idle or disabled"; fi
             fi
+            get /v1/tape '"events"' page
+            if [ "$FULL" = true ]; then
+              get /superinvestors "<title>Superinvestors"
+              get /portfolio "<title>Analyze your portfolio"
+              get /pricing "<title>Pricing"
+            fi
+            # A database read: /health/ready takes a pool connection and runs SELECT 1 (503 when
+            # the site can't get one). Cloudflare doesn't cache it (cf-cache-status: DYNAMIC).
+            get /health/ready '"ready"'
             # TLS and Cloudflare: / came through Cloudflare, and the certificate has 14+ days left.
             host=${ORIGIN#https://}; host=${host%%/*}
             if grep -qi '^server: cloudflare' "$hdr.root" && grep -qi '^cf-ray:' "$hdr.root"; then echo "ok   Cloudflare: $(grep -i '^cf-ray:' "$hdr.root" | tr -d '\r')"
             else echo "WARN Cloudflare: no server: cloudflare / cf-ray header"; fi
-            end=$(echo | timeout 20 openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null \
-              | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
-            # Unreadable or under 7 days fails the run; 7 to 13 days warns. An invalid chain or name
-            # already fails / and /stock/AAPL, since curl verifies the certificate.
-            days=$( [ -n "$end" ] && echo $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 )) || echo -1)
-            if [ "$days" -ge 14 ]; then echo "ok   TLS: certificate valid until $end"
-            elif [ "$days" -ge 7 ]; then echo "WARN TLS: certificate expires in $days days ($end)"
-            else echo "FAIL TLS: certificate unreadable or expiring in under 7 days (${end:-none})"; fails=$((fails+1)); fi
+            case $ORIGIN in https://*)  # a drill against a plain-http stub has no certificate
+              end=$(echo | timeout 20 openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null \
+                | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+              # Unreadable or under 7 days fails the run; 7 to 13 days warns. An invalid chain or name
+              # already fails / and /stock/AAPL, since curl verifies the certificate.
+              days=$( [ -n "$end" ] && echo $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 )) || echo -1)
+              if [ "$days" -ge 14 ]; then echo "ok   TLS: certificate valid until $end"
+              elif [ "$days" -ge 7 ]; then echo "WARN TLS: certificate expires in $days days ($end)"
+              else echo "FAIL TLS: certificate unreadable or expiring in under 7 days (${end:-none})"; fails=$((fails+1)); fi
+            esac
             return $fails
           }
           report="$RUNNER_TEMP/report.txt"
@@ -85,17 +91,28 @@ jobs:
             fi
             grep -E '^WARN ' "$1" | grep -vE '^WARN /(health/ready|v1/status)' | cut -c6- | sed 's/^/::warning::/' || true
           }
-          if check > "$report" 2>&1; then cat "$report"; warn "$report"; exit 0; fi
-          cat "$report"; echo "Retrying once in 30 s"; sleep 30
-          { echo "First try:"; cat "$report"; echo; echo "Retry after 30 s:"; } > "$report.all"
-          if check > "$report.last" 2>&1; then cat "$report.last" >> "$report.all"; mv "$report.all" "$report"; cat "$report"; warn "$report.last"; exit 0; fi
-          cat "$report.last" >> "$report.all"
-          mv "$report.all" "$report"; cat "$report"; exit 1
+          # Retry every 60 s while the pages fail. Outage: every try failed and the last one began
+          # 5 minutes or more after the first (HOLD and STEP are for drills only).
+          hold=${HOLD:-300}; step=${STEP:-60}; start=$(date +%s); try=1; last=$start
+          at=$(date -u +%T); check > "$report.try" 2>&1; rc=$?
+          { echo "Try 1, started $at:"; cat "$report.try"; } > "$report"
+          while [ $rc -ne 0 ] && [ $((last - start)) -lt "$hold" ]; do
+            sleep "$step"; try=$((try + 1)); last=$(date +%s)
+            at=$(date -u +%T); check > "$report.try" 2>&1; rc=$?
+            { echo; echo "Try $try, started $at:"; cat "$report.try"; } >> "$report"
+          done
+          cat "$report"
+          if [ $rc -eq 0 ]; then
+            warn "$report.try"
+            [ $try -eq 1 ] || echo "::warning::pages failed, then loaded again on try $try, $(( (last - start) / 60 )) min later: not an outage"
+            exit 0
+          fi
+          echo "::error::OUTAGE: pages failed on all $try tries over $(( (last - start) / 60 )) min"
+          exit 1
       - name: Comment on or close the uptime issue
-        # Only the 1-minute probe on gene opens uptime issues, so an outage never gets two.
-        # This job comments on the open one, or fails without opening one (the failed run
-        # emails the repository's watchers); the probe opens the issue after its second
-        # failed probe, within about 2 minutes. Whichever check sees recovery first closes it.
+        # A failed run is an outage (5 minutes of failing tries), so it opens the issue when none
+        # is open (gene's probe may have opened it already) or comments on the open one. A pass
+        # closes it.
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -112,7 +129,6 @@ jobs:
           elif [ -n "$number" ]; then
             gh issue comment "$number" --body "$body"
           else
-            echo "No open uptime issue: the probe on gene opens it after two failed probes in a row." >> "$GITHUB_STEP_SUMMARY"
-            printf '%s\n' "$body" >> "$GITHUB_STEP_SUMMARY"
+            gh issue create --label uptime --title "$TITLE" --body "$body"
           fi
           [ "$OUTCOME" = success ]
